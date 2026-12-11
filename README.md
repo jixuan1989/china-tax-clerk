@@ -19,7 +19,7 @@ China mainland tax preparation skill with a local, standard-library Python calcu
 | `surcharges` | 普通城建税、教育费附加、地方教育附加 |
 | `stamp` | 普通动产买卖合同及资金账簿印花税 |
 
-每种模式的输入口径、资格前提和排除范围见 [计算接口](references/calculator.md)。脚本输出保留公式、政策编号及草稿状态，默认省略输入副本。输出中的金额、结果和底稿编号仍可能属于内部数据。
+每种模式的输入口径、资格前提和排除范围见 [计算接口](references/calculator.md)。普通工资预扣输入仍可沿用，采用专项基本减除费用政策时须显式选择方法。脚本输出保留公式、政策编号及草稿状态，默认省略输入副本。错误响应只提示已知字段或预期格式。成功输出中的金额、结果和底稿编号仍可能属于内部数据。
 
 ## 安装与使用
 

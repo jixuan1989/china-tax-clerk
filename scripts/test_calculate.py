@@ -21,6 +21,12 @@ def sale(amount, rate='.01', waived=False, **extra):
     return {'net_sales': amount, 'rate': rate, 'waive_exemption': waived, **extra}
 
 
+def payroll_data(**extra):
+    return dict({'income_ytd': '20000', 'exempt_income_ytd': '0', 'basic_deduction_ytd': '5000',
+                 'social_deductions_ytd': '0', 'additional_deductions_ytd': '0',
+                 'other_deductions_ytd': '0', 'relief_ytd': '0', 'withheld_ytd': '0'}, **extra)
+
+
 class TaxTests(unittest.TestCase):
     def test_vat_threshold_2026_strict(self):
         for amount, expected in [('299999.99', '0'), ('300000', '3000'), ('300000.01', '3000')]:
@@ -55,6 +61,40 @@ class TaxTests(unittest.TestCase):
         self.assertEqual(taxed['due'], D('3000'))
         with self.assertRaisesRegex(ValueError, '3%'):
             calculate(small([sale('300000', waive_reduction=True)]))
+
+    def test_below_threshold_3_percent_requires_both_waivers(self):
+        with self.assertRaisesRegex(ValueError, 'waive_exemption'):
+            calculate(small([sale('50000', '.03', waive_reduction=True)]))
+        taxed = calculate(small([sale('50000', '.03', waived=True, waive_reduction=True)]))['result']
+        self.assertEqual(taxed['exempt_sales'], D('0'))
+        self.assertEqual(taxed['due'], D('1500.00'))
+
+    def test_small_vat_rounding_depends_on_applicable_form(self):
+        data = {'cycle': 'month', 'sales': [sale('100000.17')], 'prepaid': '0'}
+        old_form = calculate(request('small_vat', data, '2026-09-01', '2026-09-30'))['result']
+        self.assertEqual(old_form['tax_before_separate_reduction'], D('3000.01'))
+        self.assertEqual(old_form['separate_reduction'], D('2000.00'))
+        self.assertEqual(old_form['due'], D('1000.01'))
+        self.assertIn('VAT-FORM-2026', old_form['policy_ids'])
+        new_form = calculate(request('small_vat', data, '2027-09-01', '2027-09-30'))['result']
+        self.assertEqual(new_form['tax_before_separate_reduction'], D('1000.00'))
+        self.assertEqual(new_form['separate_reduction'], D('0.00'))
+        self.assertEqual(new_form['due'], D('1000.00'))
+        self.assertIn('VAT-FORM-2027', new_form['policy_ids'])
+
+    def test_small_vat_2026_rounds_combined_statutory_base(self):
+        for taxed_sales, adjustment in [
+                (['150000.08', '150000.09'], D('0.01')),
+                (['150000.17', '150000.17'], D('-0.01'))]:
+            with self.subTest(taxed_sales=taxed_sales):
+                data = [sale(taxed_sales[0]), sale(taxed_sales[1], '.03', waived=True, waive_reduction=True)]
+                result = calculate(small(data))['result']
+                self.assertEqual(result['tax_before_separate_reduction'], D('9000.01'))
+                self.assertEqual(result['separate_reduction'], D('3000.00'))
+                self.assertEqual(result['due'], D('6000.01'))
+                self.assertEqual(result['rounding_adjustment_to_breakdown'], adjustment)
+                self.assertEqual(sum(row['tax'] for row in result['breakdown']) + adjustment,
+                                 result['tax_liability'])
 
     def test_general_vat_and_prepayment(self):
         data = dict(sales=[dict(net_sales='100000', rate='.13')], deductible_input='10000',
@@ -139,6 +179,35 @@ class TaxTests(unittest.TestCase):
         self.assertEqual(r['due'], 0)
         self.assertEqual(r['excess_withheld_no_current_refund'], D('620'))
 
+    def test_payroll_standard_deduction_validates_month_limit(self):
+        january = '2026-01-31'
+        for amount in ('60000', '5001', '2500'):
+            with self.subTest(amount=amount), self.assertRaisesRegex(ValueError, 'basic_deduction_ytd'):
+                calculate(request('payroll', payroll_data(basic_deduction_ytd=amount), end=january))
+        result = calculate(request('payroll', payroll_data(), end=january))['result']
+        self.assertEqual(result['basic_deduction_method'], 'standard')
+        self.assertEqual(result['due'], D('450.00'))
+        may = '2026-05-31'
+        for months in (0, 2, 6, '1', True):
+            with self.subTest(months=months), self.assertRaises(ValueError):
+                calculate(request('payroll', payroll_data(employment_months_ytd=months), end=may))
+        result = calculate(request('payroll', payroll_data(employment_months_ytd=1), end=may))['result']
+        self.assertEqual(result['basic_deduction_ytd'], D('5000'))
+
+    def test_payroll_special_deduction_method_checks_and_records_its_basis(self):
+        for method, correct_deduction, bad_deduction, end, policy in [
+                ('first_wages_this_year', '25000', '5000', '2026-05-31', 'IIT-WITHHOLD-FIRST-WAGES'),
+                ('prior_year_low_income', '60000', '5000', '2026-01-31', 'IIT-WITHHOLD-LOW-INCOME')]:
+            with self.subTest(method=method):
+                data = payroll_data(basic_deduction_method=method, basic_deduction_ytd=correct_deduction)
+                result = calculate(request('payroll', data, end=end))['result']
+                self.assertEqual(result['due'], D('0.00'))
+                self.assertEqual(result['basic_deduction_method'], method)
+                self.assertIn(policy, result['policy_ids'])
+                data['basic_deduction_ytd'] = bad_deduction
+                with self.assertRaisesRegex(ValueError, 'basic_deduction_ytd'):
+                    calculate(request('payroll', data, end=end))
+
     def test_iit_income_conversion_and_refund(self):
         data = dict(wages='240000', labor='50000', author_fees='10000', royalties='10000',
                     deductions='36000', relief='0', withheld='25000')
@@ -200,10 +269,38 @@ class TaxTests(unittest.TestCase):
                     local_education_base='1000', city_rate='.05', six_taxes_eligible=False)
         self.assertEqual(calculate(request('surcharges', data, end='2026-01-31'))['result']['tax_liability'], D('50'))
 
+    def test_surcharges_round_gross_and_separate_reductions(self):
+        data = dict(cycle='month', period_sales='100000.01', city_base='1',
+                    education_base='1', local_education_base='1', city_rate='.07', six_taxes_eligible=True)
+        result = calculate(request('surcharges', data, end='2026-01-31'))['result']
+        rows = result['breakdown']
+        self.assertEqual([row['gross_tax'] for row in rows], [D('.07'), D('.03'), D('.02')])
+        self.assertEqual([row['six_taxes_reduction'] for row in rows], [D('.04'), D('.02'), D('.01')])
+        self.assertEqual([row['tax'] for row in rows], [D('.03'), D('.01'), D('.01')])
+        self.assertEqual(result['tax_liability'], D('.05'))
+        data['period_sales'] = '100000.00'
+        result = calculate(request('surcharges', data, end='2026-01-31'))['result']
+        self.assertEqual([row['exemption_relief'] for row in result['breakdown']], [0, D('.03'), D('.02')])
+        self.assertEqual(result['tax_liability'], D('.03'))
+
     def test_stamp_two_items(self):
         for item, expected in [('goods_contract', '150'), ('capital_books', '125')]:
             r = calculate(request('stamp', dict(item=item, taxable_amount='1000000', six_taxes_eligible=True)))['result']
             self.assertEqual(r['tax_liability'], D(expected))
+
+    def test_stamp_batch_by_obligation_date_and_qualification(self):
+        root = Path(__file__).resolve().parents[1]
+        april = dict(item='goods_contract', taxable_amount='1000000', six_taxes_eligible=True)
+        other = dict(april, six_taxes_eligible=False)
+        reqs = [request('stamp', april, '2026-04-01', '2026-04-30'),
+                request('stamp', other, '2026-05-01', '2026-06-30')]
+        process = subprocess.run([sys.executable, str(root / 'scripts/calculate.py'), '-'],
+                                 input=json.dumps(reqs), text=True, capture_output=True)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        calculations = json.loads(process.stdout)['calculations']
+        liabilities = [D(calc['result']['tax_liability']) for calc in calculations]
+        self.assertEqual(liabilities, [D('150'), D('300')])
+        self.assertEqual(sum(liabilities), D('450'))
 
     def test_progressive_tax_against_independent_bracket_integration(self):
         # 独立分段累加，不复用速算扣除公式；覆盖每个边界及两侧。
@@ -254,6 +351,34 @@ class TaxTests(unittest.TestCase):
                              input=json.dumps(req), capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(json.loads(run.stdout)['calculations']['input'], data)
+
+    def test_cli_errors_report_safe_fields_and_never_echo_request_values(self):
+        root = Path(__file__).resolve().parents[1]
+        command = [sys.executable, str(root / 'scripts/calculate.py')]
+        marker = 'SYNTHETIC-PRIVATE-MARKER'
+        req = dict(small([sale('100000')]), id=marker)
+        bad_amount = dict(req, data=dict(req['data'], prepaid=marker))
+        unknown_field = dict(req, data=dict(req['data'], **{marker: True}))
+        sealed_requests = [
+            (['-'], json.dumps(dict(req, period_start=marker)), 'period_start'),
+            (['-'], json.dumps(dict(req, period_end='20260331')), 'period_end'),
+            (['--include-input', '-'], json.dumps([req, unknown_field]), '未知字段'),
+            (['-'], json.dumps(dict(req, id={'name': marker})), 'id'),
+            (['-'], json.dumps(bad_amount), 'prepaid'),
+            (['-'], '{"' + marker, 'JSON'),
+            (['/nonexistent-' + marker + '/input.json'], None, '读取'),
+            (['--invalid-' + marker, '-'], None, '命令用法'),
+        ]
+        for args, raw, expected_error in sealed_requests:
+            with self.subTest(expected_error=expected_error):
+                process = subprocess.run(command + args, input=raw, text=True, capture_output=True)
+                self.assertEqual(process.returncode, 2)
+                error = json.loads(process.stdout)
+                self.assertEqual(set(error), {'success', 'error'})
+                self.assertFalse(error['success'])
+                self.assertIn(expected_error, error['error'])
+                self.assertNotIn(marker, process.stdout + process.stderr)
+        self.assertEqual(calculate(dict(req, id='WP-001'))['id'], 'WP-001')
 
 
 if __name__ == '__main__':

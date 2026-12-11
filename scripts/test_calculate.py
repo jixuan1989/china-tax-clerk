@@ -17,8 +17,8 @@ def small(sales, end='2026-03-31', cycle='quarter'):
     return request('small_vat', {'cycle': cycle, 'sales': sales, 'prepaid': '0'}, end=end)
 
 
-def sale(amount, rate='.01', waived=False):
-    return {'net_sales': amount, 'rate': rate, 'waive_exemption': waived}
+def sale(amount, rate='.01', waived=False, **extra):
+    return {'net_sales': amount, 'rate': rate, 'waive_exemption': waived, **extra}
 
 
 class TaxTests(unittest.TestCase):
@@ -41,19 +41,56 @@ class TaxTests(unittest.TestCase):
         self.assertEqual(r['due'], D('3000'))
 
     def test_mixed_rates(self):
-        r = calculate(small([sale('100000'), sale('200000', '.03')]))['result']
+        r = calculate(small([sale('100000'), sale('200000', '.03', waive_reduction=True)]))['result']
         self.assertEqual(r['due'], D('7000'))
+
+    def test_vat_3_percent_requires_reduction_waiver_for_taxable_sales(self):
+        for amount, waived in [('300000', False), ('100000', True)]:
+            with self.subTest(amount=amount, waive_exemption=waived):
+                with self.assertRaisesRegex(ValueError, 'waive_reduction'):
+                    calculate(small([sale(amount, '.03', waived)]))
+        exempt = calculate(small([sale('100000', '.03')]))['result']
+        self.assertEqual(exempt['due'], D('0'))
+        taxed = calculate(small([sale('100000', '.03', waived=True, waive_reduction=True)]))['result']
+        self.assertEqual(taxed['due'], D('3000'))
+        with self.assertRaisesRegex(ValueError, '3%'):
+            calculate(small([sale('300000', waive_reduction=True)]))
 
     def test_general_vat_and_prepayment(self):
         data = dict(sales=[dict(net_sales='100000', rate='.13')], deductible_input='10000',
                     input_transfer_out='500', opening_credit='1000', prepaid='500')
-        r = calculate(request('general_vat', data))['result']
+        r = calculate(request('general_vat', data, end='2026-01-31'))['result']
         self.assertEqual(r['tax_liability'], D('2500'))
         self.assertEqual(r['due'], D('2000'))
         data.update(deductible_input='20000', prepaid='2000')
-        r = calculate(request('general_vat', data))['result']
+        r = calculate(request('general_vat', data, end='2026-01-31'))['result']
         self.assertEqual(r['carryforward_input_credit'], D('7500'))
         self.assertEqual(r['prepayment_balance_to_review'], D('2000'))
+
+    def test_general_vat_validates_complete_period(self):
+        data = dict(sales=[dict(net_sales='100000', rate='.13')], deductible_input='0',
+                    input_transfer_out='0', opening_credit='0', prepaid='0')
+        with self.assertRaisesRegex(ValueError, '完整自然月'):
+            calculate(request('general_vat', data, '2026-02-03', '2026-02-04'))
+        with self.assertRaisesRegex(ValueError, '完整自然月'):
+            calculate(request('general_vat', data, end='2026-03-31'))
+        data['cycle'] = 'quarter'
+        self.assertEqual(calculate(request('general_vat', data, end='2026-03-31'))['result']['cycle'],
+                         'quarter')
+        with self.assertRaisesRegex(ValueError, '完整自然月'):
+            calculate(request('general_vat', data, '2026-02-01', '2026-04-30'))
+
+    def test_general_vat_reconciles_only_confirmed_invoice_sales(self):
+        data = dict(sales=[dict(net_sales='100090', rate='.06', confirmed_invoice_tax='6010'),
+                           dict(net_sales='100', rate='.06')],
+                    deductible_input='0', input_transfer_out='0', opening_credit='0', prepaid='0')
+        result = calculate(request('general_vat', data, end='2026-01-31'))['result']
+        self.assertEqual(result['output_tax'], D('6011.40'))
+        self.assertEqual(result['due'], D('6011.40'))
+        self.assertEqual(result['invoice_tax_reconciliation'], [{
+            'rate': D('.06'), 'confirmed_invoice_net_sales': D('100090'), 'confirmed_invoice_tax': D('6010'),
+            'recalculated_invoice_tax': D('6005.40'), 'difference_confirmed_minus_recalculated': D('4.60'),
+        }])
 
     def test_cit_small_and_cliff(self):
         data = dict(assessment='annual', tax_base='3000000', employees_average='300',
@@ -79,6 +116,17 @@ class TaxTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             calculate(request('cit', data, '2026-07-01', '2026-09-30'))
 
+    def test_cit_prepayment_requires_confirmed_cycle_end(self):
+        data = dict(assessment='prepayment', tax_base='1000', employees_average='3',
+                    assets_average='1000000', industry_allowed=True, prepaid='0')
+        with self.assertRaisesRegex(ValueError, '最后一天'):
+            calculate(request('cit', data, end='2026-02-12'))
+        self.assertEqual(calculate(request('cit', data, end='2026-02-28'))['result']['due'], D('50'))
+        data['cycle'] = 'quarter'
+        with self.assertRaisesRegex(ValueError, '最后一天'):
+            calculate(request('cit', data, end='2026-02-28'))
+        self.assertEqual(calculate(request('cit', data, end='2026-03-31'))['result']['due'], D('50'))
+
     def test_payroll_cumulative_and_no_negative_refund(self):
         data = dict(income_ytd='120000', exempt_income_ytd='0', basic_deduction_ytd='30000',
                     social_deductions_ytd='9000', additional_deductions_ytd='12000',
@@ -101,19 +149,41 @@ class TaxTests(unittest.TestCase):
         self.assertTrue(r['filing_exemption_review_required'])
 
     def test_bonus_unused_deductions(self):
-        r = calculate(request('bonus_compare', dict(annual_net_before_bonus='-10000', bonus='36000', eligible_once=True)))['result']
+        data = dict(annual_net_before_bonus='-10000', bonus='36000', eligible_once=True,
+                    deductions_unchanged=True)
+        r = calculate(request('bonus_compare', data))['result']
         self.assertEqual(r['separate_total_annual_tax'], D('1080'))
         self.assertEqual(r['merged_total_annual_tax'], D('780'))
         self.assertEqual(r['lower_tax_option'], 'merged')
 
     def test_bonus_threshold_cliff_and_quick_deduction_once(self):
         for bonus, expected in [('36000', '1080'), ('36000.01', '3390.00'), ('42000', '3990')]:
-            r = calculate(request('bonus_compare', dict(annual_net_before_bonus='100000', bonus=bonus, eligible_once=True)))['result']
+            data = dict(annual_net_before_bonus='100000', bonus=bonus, eligible_once=True,
+                        deductions_unchanged=True)
+            r = calculate(request('bonus_compare', data))['result']
             self.assertEqual(r['bonus_separate_tax'], D(expected))
 
     def test_bonus_single_opportunity_required(self):
-        with self.assertRaises(ValueError):
-            calculate(request('bonus_compare', dict(annual_net_before_bonus='1000', bonus='1000', eligible_once=False)))
+        data = dict(annual_net_before_bonus='1000', bonus='1000', eligible_once=False,
+                    deductions_unchanged=True)
+        with self.assertRaisesRegex(ValueError, '本年单独计税机会'):
+            calculate(request('bonus_compare', data))
+
+    def test_bonus_recomputes_merged_income_when_donation_limit_changes(self):
+        # 奖金前应税额100,000，捐赠限额30,000；奖金并入后限额41,100。
+        data = dict(annual_net_before_bonus='70000', bonus='37000', eligible_once=True,
+                    merged_annual_net='95900')
+        result = calculate(request('bonus_compare', data))['result']
+        self.assertEqual(result['separate_total_annual_tax'], D('7970'))
+        self.assertEqual(result['merged_total_annual_tax'], D('7070'))
+        self.assertEqual(result['lower_tax_option'], 'merged')
+
+    def test_bonus_requires_explicit_and_unambiguous_merged_basis(self):
+        data = dict(annual_net_before_bonus='70000', bonus='37000', eligible_once=True)
+        for extra in ({}, {'deductions_unchanged': False},
+                      {'merged_annual_net': '95900', 'deductions_unchanged': True}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'merged_annual_net'):
+                calculate(request('bonus_compare', dict(data, **extra)))
 
     def test_surcharge_education_threshold_differs_from_vat(self):
         data = dict(cycle='quarter', period_sales='300000', city_base='3000',
@@ -169,9 +239,21 @@ class TaxTests(unittest.TestCase):
         results = json.loads(run.stdout)['calculations']
         self.assertEqual(len(results), 8)
         self.assertTrue(all(r['status'] == 'draft_calculation_not_filed' for r in results))
+        self.assertTrue(all('input' not in r for r in results))
         bad = subprocess.run([sys.executable, str(root / 'scripts/calculate.py'), '-'], input='{}', capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
         self.assertFalse(json.loads(bad.stdout)['success'])
+
+    def test_api_and_cli_echo_only_when_requested(self):
+        data = dict(item='goods_contract', taxable_amount='1000000', six_taxes_eligible=True)
+        req = request('stamp', data)
+        self.assertNotIn('input', calculate(req))
+        self.assertEqual(calculate(req, include_input=True)['input'], data)
+        root = Path(__file__).resolve().parents[1]
+        run = subprocess.run([sys.executable, str(root / 'scripts/calculate.py'), '--include-input', '-'],
+                             input=json.dumps(req), capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(json.loads(run.stdout)['calculations']['input'], data)
 
 
 if __name__ == '__main__':

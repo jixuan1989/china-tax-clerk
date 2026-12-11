@@ -2,7 +2,7 @@
 
 面向中国大陆常见企业税费的 Agent Skill：核对资料、查证政策、运行确定性计算、生成申报底稿和复核清单。
 
-**v0.1.0 是初始测算版本。** 内置政策快照为 2026-10-10，计算脚本仅接受 2026—2027 年同一年度内的所属期。正式使用前须核验当期政策、地区口径及业务适用条件。2027 年规则依据已公布政策的有效期推算，届时仍需核验。
+内置计税规则快照为 2026-10-10，计算脚本仅接受 2026—2027 年同一年度内的所属期。按申报所属期核验当期政策、地区口径及业务适用条件。新版增值税申报表适用于 2027 年起的所属期，表单与本地测算的映射需要复核。 [新版增值税申报表公告](https://dalian.chinatax.gov.cn/art/2026/12/1/art_2134_718822.html)
 
 China mainland tax preparation skill with a local, standard-library Python calculator, policy references, workpaper templates, and synthetic regression tests.
 
@@ -19,29 +19,23 @@ China mainland tax preparation skill with a local, standard-library Python calcu
 | `surcharges` | 普通城建税、教育费附加、地方教育附加 |
 | `stamp` | 普通动产买卖合同及资金账簿印花税 |
 
-每种模式的输入口径、资格前提和排除范围见 [计算接口](references/calculator.md)。脚本输出保留输入、公式、政策编号及草稿状态。
+每种模式的输入口径、资格前提和排除范围见 [计算接口](references/calculator.md)。脚本输出保留公式、政策编号及草稿状态，默认省略输入副本。输出中的金额、结果和底稿编号仍可能属于内部数据。
 
 ## 安装与使用
-
-### ClawHub
-
-已安装并配置 ClawHub CLI 的环境中运行：
-
-```bash
-clawhub install china-tax-clerk --version 0.1.0
-```
 
 ### Codex
 
 将仓库克隆到本机技能目录；目标目录须不存在。如果已经安装，请先比较版本并保留本地修改。
 
 ```bash
-git clone --branch v0.1.0 --depth 1 https://github.com/KAImomo99/china-tax-clerk.git ~/.codex/skills/china-tax-clerk
+git clone --depth 1 https://github.com/jixuan1989/china-tax-clerk.git ~/.codex/skills/china-tax-clerk
 ```
 
 若设置了自定义 `CODEX_HOME`，使用对应的 `skills/china-tax-clerk` 目录。随后在支持 Agent Skills 的会话中调用：
 
 > 使用 $china-tax-clerk 为我的中国大陆企业核对本期税费，先列出影响计算的缺失资料，再生成计税底稿和申报准备清单。
+
+Cherry Studio 可从「设置 → 技能 → 添加 → 本地导入」导入完整克隆目录。目标智能体需要能在本机运行 Python，才能使用计算器。
 
 ### 直接运行计算器
 
@@ -55,11 +49,13 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
 `assets/examples.json` 是 8 组人工构造的演示数据。实际输入文件、客户资料和输出底稿应保存在仓库之外。
 
-计算脚本本身不联网、不上传资料、不连接税务局。政策查证由运行技能的 Agent 使用其已有搜索/浏览能力完成；本技能不内置搜索服务。正式办税需另行取得相应系统访问权限及用户授权。
+如果内部留档确实需要在同一个文件里附上原始输入，可以在本地命令上显式加 `--include-input`。正常测算和交给智能体复核时使用默认输出。
+
+计算器独立运行时只读指定输入、在本机计算并输出结果。政策查证使用宿主已有的搜索或浏览工具，查询只带法规、税种、地区和所属期等公开条件。发票、账簿、证件和工资在经许可的环境内处理。云模型或远程工具读取文件和命令输出时，会依其配置接收相应内容。正式对外填报须核对官方渠道、授权范围和实际接收方。
 
 ## 验证情况与边界
 
-发布前已运行 20 项 `unittest` 测试，覆盖门槛、税率分档、优惠资格、累计预缴、舍入及错误输入；累进税另用独立分段累加方法交叉检查。GitHub Actions 会在 Python 3.10 和 3.13 上运行同一测试集。
+仓库的 `unittest` 测试覆盖税率门槛、优惠资格、累计预缴、舍入、奖金方案和错误输入。累进税另用独立分段累加方法交叉检查。GitHub Actions 会在 Python 3.10 和 3.13 上运行同一测试集。
 
 这些测试验证的是已实现算法和合成案例。尚未进行真实企业账套试点、税务局系统逐表对照或独立税务专业人员验收；不代表税务机关认可或实际申报成功。
 

@@ -68,15 +68,14 @@ def tax(base, monthly=False):
                     'tax': q(base * D(rate) - D(deduction) / divisor)}
 
 
-def period_threshold(req, cycle):
+def validate_natural_period(req, cycle):
     check(cycle in ('month', 'quarter'), 'cycle 必须为 month 或 quarter')
     start, end = date.fromisoformat(req['period_start']), date.fromisoformat(req['period_end'])
     first_month = end.month if cycle == 'month' else ((end.month - 1) // 3) * 3 + 1
     last_month = first_month if cycle == 'month' else first_month + 2
     check(start == date(end.year, first_month, 1) and
           end == date(end.year, last_month, calendar.monthrange(end.year, last_month)[1]),
-          '本模式要求完整自然月/季；首期短期间或不规则期间需专项核验')
-    return D(100000 if cycle == 'month' else 300000)
+          '本模式要求完整自然月或季度。短期间或不规则期间需专项核验')
 
 
 def annual_period(req):
@@ -87,18 +86,27 @@ def annual_period(req):
 
 def small_vat(req, data):
     fields(data, 'cycle sales prepaid')
-    threshold = period_threshold(req, data['cycle'])
+    cycle = data['cycle']
+    validate_natural_period(req, cycle)
+    threshold = D(100000 if cycle == 'month' else 300000)
     check(isinstance(data['sales'], list) and data['sales'], 'sales 需至少一行；零收入填明确的0行')
     rows = []
     for row in data['sales']:
-        fields(row, 'net_sales rate waive_exemption')
+        fields(row, 'net_sales rate waive_exemption', ('waive_reduction',))
         net, rate = money(row['net_sales']), number(row['rate'])
         check(rate in (D('.01'), D('.03')), '仅普通1%/3%小规模业务')
-        rows.append((net, rate, flag(row, 'waive_exemption')))
+        waive_reduction = 'waive_reduction' in row and flag(row, 'waive_reduction')
+        check(not waive_reduction or rate == D('.03'), '放弃减征的销售行应使用3%征收率')
+        rows.append((net, rate, flag(row, 'waive_exemption'), waive_reduction))
     total = sum((r[0] for r in rows), ZERO)
     below = total < threshold  # 2026增值税法第23条，等于起征点也全额计税。
-    taxable_by_rate = {r: sum((n for n, rr, w in rows if rr == r and (w or not below)), ZERO)
-                       for r in (D('.01'), D('.03'))}
+    taxable_by_rate = {D('.01'): ZERO, D('.03'): ZERO}
+    for net, rate, waive_exemption, waive_reduction in rows:
+        if below and not waive_exemption:
+            continue
+        if net > ZERO and rate == D('.03'):
+            check(waive_reduction, '按3%计税须另行确认放弃减征（waive_reduction=true）')
+        taxable_by_rate[rate] += net
     breakdown = [{'rate': r, 'taxable_sales': n, 'tax': q(n * r)}
                  for r, n in taxable_by_rate.items()]
     liability = sum((r['tax'] for r in breakdown), ZERO)
@@ -113,14 +121,22 @@ def small_vat(req, data):
 
 
 def general_vat(req, data):
-    fields(data, 'sales deductible_input input_transfer_out opening_credit prepaid')
+    fields(data, 'sales deductible_input input_transfer_out opening_credit prepaid', ('cycle',))
+    cycle = data.get('cycle', 'month')
+    validate_natural_period(req, cycle)
     check(isinstance(data['sales'], list) and data['sales'], 'sales 需至少一行')
     groups = {r: ZERO for r in (D('.13'), D('.09'), D('.06'))}
+    invoice_groups = {}
     for row in data['sales']:
-        fields(row, 'net_sales rate')
+        fields(row, 'net_sales rate', ('confirmed_invoice_tax',))
         rate = number(row['rate'])
         check(rate in groups, '一般模式仅普通13%/9%/6%；简易/免税/出口等另算')
-        groups[rate] += money(row['net_sales'])
+        net_sales = money(row['net_sales'])
+        groups[rate] += net_sales
+        if 'confirmed_invoice_tax' in row:
+            invoice_sales, invoice_tax = invoice_groups.get(rate, (ZERO, ZERO))
+            invoice_groups[rate] = (invoice_sales + net_sales,
+                                    invoice_tax + money(row['confirmed_invoice_tax']))
     breakdown = [{'rate': r, 'net_sales': n, 'output_tax': q(n * r)} for r, n in groups.items()]
     output = sum((r['output_tax'] for r in breakdown), ZERO)
     inputs = money(data['deductible_input'])
@@ -128,23 +144,39 @@ def general_vat(req, data):
     opening, prepaid = money(data['opening_credit']), money(data['prepaid'])
     balance = output + transfer - inputs - opening
     liability = max(balance, ZERO)
-    return {'breakdown': breakdown, 'output_tax': output, 'input_credit': inputs,
-            'input_transfer_out': transfer, 'opening_credit': opening,
-            'tax_liability': liability, 'carryforward_input_credit': max(-balance, ZERO),
-            'prepaid': prepaid, 'due': max(liability - prepaid, ZERO),
-            'prepayment_balance_to_review': max(prepaid - liability, ZERO),
-            'formula': '销项+进项转出−本期可抵扣进项−上期留抵；负数为留抵，预缴另外扣减',
-            'policy_ids': ['VAT-LAW', 'VAT-REG']}
+    result = {'cycle': cycle, 'breakdown': breakdown, 'output_tax': output, 'input_credit': inputs,
+              'input_transfer_out': transfer, 'opening_credit': opening,
+              'tax_liability': liability, 'carryforward_input_credit': max(-balance, ZERO),
+              'prepaid': prepaid, 'due': max(liability - prepaid, ZERO),
+              'prepayment_balance_to_review': max(prepaid - liability, ZERO),
+              'formula': '按税率组销售额复算销项+进项转出−本期可抵扣进项−上期留抵；预缴另外扣减',
+              'policy_ids': ['VAT-LAW', 'VAT-REG']}
+    if invoice_groups:
+        reconciliation = []
+        for rate, (invoice_sales, invoice_tax) in invoice_groups.items():
+            recalculated_tax = q(invoice_sales * rate)
+            reconciliation.append({'rate': rate, 'confirmed_invoice_net_sales': invoice_sales,
+                                   'confirmed_invoice_tax': invoice_tax,
+                                   'recalculated_invoice_tax': recalculated_tax,
+                                   'difference_confirmed_minus_recalculated': invoice_tax - recalculated_tax})
+        result['invoice_tax_reconciliation'] = reconciliation
+    return result
 
 
 def cit(req, data):
-    fields(data, 'assessment tax_base employees_average assets_average industry_allowed prepaid')
+    fields(data, 'assessment tax_base employees_average assets_average industry_allowed prepaid', ('cycle',))
     check(data['assessment'] in ('annual', 'prepayment'), 'assessment 必须为 annual/prepayment')
     if data['assessment'] == 'annual':
+        check('cycle' not in data, '年度汇算无需 cycle')
         annual_period(req)
     else:
+        cycle = data.get('cycle', 'month')
+        check(cycle in ('month', 'quarter'), '预缴 cycle 必须为 month 或 quarter')
         end = date.fromisoformat(req['period_end'])
         check(req['period_start'] == f'{end.year}-01-01', '预缴基数及已预缴必须为本年累计')
+        check(end.day == calendar.monthrange(end.year, end.month)[1] and
+              (cycle == 'month' or end.month in (3, 6, 9, 12)),
+              '累计预缴止日须为所选月或季的最后一天')
     base = max(money(data['tax_base'], signed=True), ZERO)
     employees = number(data['employees_average'])
     check(employees >= 0, '从业人数不能为负')
@@ -200,28 +232,37 @@ def iit_annual(req, data):
 
 
 def bonus_compare(req, data):
-    fields(data, 'annual_net_before_bonus bonus eligible_once')
+    fields(data, 'annual_net_before_bonus bonus eligible_once', ('merged_annual_net', 'deductions_unchanged'))
     annual_period(req)
     check(flag(data, 'eligible_once'), '需符合全年一次性奖金条件且本年单独计税机会尚可用')
     net = money(data['annual_net_before_bonus'], signed=True)
     bonus = money(data['bonus'])
+    check(('merged_annual_net' in data) != ('deductions_unchanged' in data),
+          '须二选一：提供重新核定的 merged_annual_net，或确认 deductions_unchanged=true')
+    if 'merged_annual_net' in data:
+        merged_net = money(data['merged_annual_net'], signed=True)
+    else:
+        check(flag(data, 'deductions_unchanged'), '扣除不同时须提供重新核定的 merged_annual_net')
+        merged_net = net + bonus
     monthly = tax(bonus / D(12), monthly=True)
     bonus_tax = q(bonus * monthly['rate'] - monthly['quick_deduction'])
     separate = tax(net)['tax'] + bonus_tax
-    merged = tax(net + bonus)['tax']
-    return {'annual_net_before_bonus': net, 'bonus': bonus,
+    merged = tax(merged_net)['tax']
+    return {'annual_net_before_bonus': net, 'bonus': bonus, 'merged_annual_net': merged_net,
             'bonus_monthly_basis': bonus / D(12), 'bonus_rate': monthly['rate'],
             'bonus_quick_deduction': monthly['quick_deduction'], 'bonus_separate_tax': bonus_tax,
             'separate_total_annual_tax': separate, 'merged_total_annual_tax': merged,
             'lower_tax_option': 'equal' if merged == separate else ('merged' if merged < separate else 'separate'),
             'difference': abs(merged - separate),
-            'formula': '比较综合所得税(max(净所得,0))+奖金单独税 与 综合所得税(max(净所得+奖金,0))',
+            'formula': '比较单独方案综合所得税+奖金单独税，与按并入方案净所得计算的综合所得税',
             'policy_ids': ['IIT-LAW', 'IIT-BONUS', 'IIT-BONUS-ONCE']}
 
 
 def surcharges(req, data):
     fields(data, 'cycle period_sales city_base education_base local_education_base city_rate six_taxes_eligible')
-    threshold = period_threshold(req, data['cycle'])
+    cycle = data['cycle']
+    validate_natural_period(req, cycle)
+    threshold = D(100000 if cycle == 'month' else 300000)
     sales = money(data['period_sales'])
     city_rate = number(data['city_rate'])
     check(city_rate in (D('.07'), D('.05'), D('.01')), '城建税率必须已按所在地确认7%/5%/1%')
@@ -262,7 +303,7 @@ MODES = {'small_vat': small_vat, 'general_vat': general_vat, 'cit': cit,
          'surcharges': surcharges, 'stamp': stamp}
 
 
-def calculate(req):
+def calculate(req, *, include_input=False):
     fields(req, 'mode period_start period_end scope_confirmed data', ('id',))
     check(flag(req, 'scope_confirmed'), '需先按calculator.md确认主体/资格、数据口径与业务范围')
     start, end = date.fromisoformat(req['period_start']), date.fromisoformat(req['period_end'])
@@ -270,12 +311,15 @@ def calculate(req):
           '仅支持2026—2027同一年度内所属期；旧期/跨年/优惠到期需更新政策与算法')
     check(req['mode'] in MODES, '不支持的计算模式')
     result = MODES[req['mode']](req, req['data'])
-    return {'id': req.get('id'), 'mode': req['mode'], 'period_start': req['period_start'],
-            'period_end': req['period_end'], 'status': 'draft_calculation_not_filed',
-            'currency': 'CNY', 'policy_snapshot': SNAPSHOT,
-            'policy_index': 'references/policies.md', 'current_policy_review_required': True,
-            'rounding': 'Decimal ROUND_HALF_UP; cents; reconcile official form rounding',
-            'input': req['data'], 'result': result}
+    calculation = {'id': req.get('id'), 'mode': req['mode'], 'period_start': req['period_start'],
+                   'period_end': req['period_end'], 'status': 'draft_calculation_not_filed',
+                   'currency': 'CNY', 'policy_snapshot': SNAPSHOT,
+                   'policy_index': 'references/policies.md', 'current_policy_review_required': True,
+                   'rounding': 'Decimal ROUND_HALF_UP; cents; reconcile official form rounding',
+                   'result': result}
+    if include_input is True:
+        calculation['input'] = req['data']
+    return calculation
 
 
 def encode(obj):
@@ -287,12 +331,16 @@ def encode(obj):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input', help='JSON文件，单个请求或请求数组；- 从stdin读取')
+    parser.add_argument('--include-input', action='store_true', help='本地留档需要时在输出中附带原始 data')
     args = parser.parse_args()
     try:
         raw = sys.stdin.read() if args.input == '-' else Path(args.input).read_text(encoding='utf-8')
         payload = json.loads(raw, parse_float=D)
         check(not isinstance(payload, list) or bool(payload), '请求数组不能为空')
-        result = [calculate(r) for r in payload] if isinstance(payload, list) else calculate(payload)
+        if isinstance(payload, list):
+            result = [calculate(req, include_input=args.include_input) for req in payload]
+        else:
+            result = calculate(payload, include_input=args.include_input)
         print(json.dumps({'success': True, 'calculations': result}, ensure_ascii=False, indent=2, default=encode))
         return 0
     except (ValueError, TypeError, KeyError, InvalidOperation, OSError) as exc:

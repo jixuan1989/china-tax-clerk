@@ -164,8 +164,10 @@ class TaxTests(unittest.TestCase):
             self.assertEqual(r['bonus_separate_tax'], D(expected))
 
     def test_bonus_single_opportunity_required(self):
-        with self.assertRaises(ValueError):
-            calculate(request('bonus_compare', dict(annual_net_before_bonus='1000', bonus='1000', eligible_once=False)))
+        data = dict(annual_net_before_bonus='1000', bonus='1000', eligible_once=False,
+                    deductions_unchanged=True)
+        with self.assertRaisesRegex(ValueError, '本年单独计税机会'):
+            calculate(request('bonus_compare', data))
 
     def test_bonus_recomputes_merged_income_when_donation_limit_changes(self):
         # 奖金前应税额100,000，捐赠限额30,000；奖金并入后限额41,100。
